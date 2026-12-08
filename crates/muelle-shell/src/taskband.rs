@@ -211,12 +211,12 @@ const SHELL_GRACE: Duration = Duration::from_millis(1500);
 /// nothing if Explorer does not quit in time: then no second one starts.
 pub fn restart_explorer() {
     std::thread::spawn(|| {
-        let Some(tray) = tray() else {
+        let Some(old_tray) = tray() else {
             return;
         };
         let mut pid = 0u32;
         // SAFETY: Read-only query of Explorer's window.
-        unsafe { GetWindowThreadProcessId(tray, Some(&mut pid)) };
+        unsafe { GetWindowThreadProcessId(old_tray, Some(&mut pid)) };
         // SAFETY: Opened only to wait on; closed below.
         let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
             crate::log::line("insignias: no se pudo abrir Explorer para reiniciarlo");
@@ -225,7 +225,7 @@ pub fn restart_explorer() {
         // SAFETY: A payload-free message to Explorer's taskbar; the handle
         // is ours and closed once waited on.
         let exited = unsafe {
-            let posted = PostMessageW(Some(tray), EXIT_EXPLORER, WPARAM(0), LPARAM(0)).is_ok();
+            let posted = PostMessageW(Some(old_tray), EXIT_EXPLORER, WPARAM(0), LPARAM(0)).is_ok();
             let exited = posted
                 && WaitForSingleObject(process, EXIT_WAIT.as_millis() as u32) == WAIT_OBJECT_0;
             let _ = CloseHandle(process);
