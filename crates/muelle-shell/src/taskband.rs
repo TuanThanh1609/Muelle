@@ -19,18 +19,16 @@
 //! keeps sending its overlays to Explorer's hidden band: `restart_explorer`
 //! destroys that band, and their next call reaches the dock.
 
-use std::time::Duration;
-
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::WindowsAndMessaging::{
             EnumChildWindows, FindWindowExW, FindWindowW, GetClassNameW, GetPropW,
-            GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetPropW, WM_USER,
+            GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetPropW, WM_USER,
         },
     },
-    core::{BOOL, PCWSTR, w},
+    core::{BOOL, PCWSTR, PWSTR, w},
 };
 
 const PROPERTY: PCWSTR = w!("TaskbandHWND");
@@ -204,19 +202,14 @@ pub fn folder_windows_open() -> bool {
     false
 }
 
-/// The taskbar's own "Exit Explorer" (Ctrl+Shift+right-click on it):
-/// Explorer saves its state and quits.
-const EXIT_EXPLORER: u32 = WM_USER + 436;
-/// How long Explorer may take to quit before the restart is given up.
-const EXIT_WAIT: Duration = Duration::from_secs(10);
-/// How long to leave Windows to bring the shell back itself before
-/// starting it.
-const SHELL_GRACE: Duration = Duration::from_millis(1500);
-
 /// Restarts Explorer on a thread of its own, so apps already running send
 /// their next taskbar call to whoever holds the property (see the note
-/// above). The dock takes the new taskbar's calls on `TaskbarCreated`. Does
-/// nothing if Explorer does not quit in time: then no second one starts.
+/// above). The dock takes the new taskbar's calls on `TaskbarCreated`.
+///
+/// Through the Restart Manager, as Task Manager's "Restart" does: Explorer
+/// saves its state, quits and comes back with its folders. The taskbar's
+/// own "Exit Explorer" message is not used: on recent Windows it closes the
+/// taskbar and leaves the process running without one.
 pub fn restart_explorer() {
     std::thread::spawn(|| {
         let Some(old_tray) = tray() else {
@@ -225,34 +218,43 @@ pub fn restart_explorer() {
         let mut pid = 0u32;
         // SAFETY: Read-only query of Explorer's window.
         unsafe { GetWindowThreadProcessId(old_tray, Some(&mut pid)) };
-        // SAFETY: Opened only to wait on; closed below.
-        let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
-            crate::log::line("insignias: no se pudo abrir Explorer para reiniciarlo");
-            return;
-        };
-        // SAFETY: A payload-free message to Explorer's taskbar; the handle
-        // is ours and closed once waited on.
-        let exited = unsafe {
-            let posted = PostMessageW(Some(old_tray), EXIT_EXPLORER, WPARAM(0), LPARAM(0)).is_ok();
-            let exited = posted
-                && WaitForSingleObject(process, EXIT_WAIT.as_millis() as u32) == WAIT_OBJECT_0;
-            let _ = CloseHandle(process);
-            exited
-        };
-        if !exited {
-            crate::log::line("insignias: Explorer no se cerró; no se reinicia");
-            return;
-        }
-        std::thread::sleep(SHELL_GRACE);
-        if tray().is_some() {
-            return;
-        }
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
-        match std::process::Command::new(format!(r"{windir}\explorer.exe")).spawn() {
-            Ok(_) => crate::log::line("insignias: Explorer reiniciado para las apps ya abiertas"),
-            Err(error) => crate::log::line(&format!("insignias: Explorer no arrancó: {error}")),
+        match restart_process(pid) {
+            Ok(()) => crate::log::line("insignias: Explorer reiniciado para las apps ya abiertas"),
+            Err(error) => {
+                crate::log::line(&format!("insignias: Explorer no se reinició: {error}"));
+            }
         }
     });
+}
+
+/// Shuts down and restarts the process `pid` with the Restart Manager.
+fn restart_process(pid: u32) -> windows::core::Result<()> {
+    use windows::Win32::System::RestartManager::{
+        CCH_RM_SESSION_KEY, RM_UNIQUE_PROCESS, RmEndSession, RmForceShutdown, RmRegisterResources,
+        RmRestart, RmShutdown, RmStartSession,
+    };
+    // SAFETY: The process handle is closed before use of the times; the
+    // session is ended on every path; buffers outlive the calls.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let (mut created, mut exited, mut kernel, mut user) = Default::default();
+        let times = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        times?;
+        let mut session = 0u32;
+        let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())).ok()?;
+        let explorer = [RM_UNIQUE_PROCESS {
+            dwProcessId: pid,
+            ProcessStartTime: created,
+        }];
+        let result = RmRegisterResources(session, None, Some(&explorer), None)
+            .ok()
+            .and_then(|()| RmShutdown(session, RmForceShutdown.0 as u32, None).ok())
+            .and_then(|()| RmRestart(session, None, None).ok());
+        let _ = RmEndSession(session);
+        result
+    }
 }
 
 fn give_back(tray: HWND) {
