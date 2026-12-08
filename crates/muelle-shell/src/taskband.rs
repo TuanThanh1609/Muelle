@@ -26,8 +26,8 @@ use windows::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         UI::WindowsAndMessaging::{
-            EnumChildWindows, FindWindowW, GetClassNameW, GetPropW, GetWindowThreadProcessId,
-            IsWindow, PostMessageW, SetPropW, WM_USER,
+            EnumChildWindows, FindWindowExW, FindWindowW, GetClassNameW, GetPropW,
+            GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetPropW, WM_USER,
         },
     },
     core::{BOOL, PCWSTR, w},
@@ -190,10 +190,18 @@ pub fn held_by_explorer() -> bool {
 }
 
 /// Whether File Explorer shows folder windows, which a restart of
-/// Explorer would close.
+/// Explorer would close. The hidden one Windows 11 keeps ready, to open the
+/// next folder faster, does not count.
 pub fn folder_windows_open() -> bool {
-    // SAFETY: Read-only lookup with a static class name.
-    unsafe { FindWindowW(w!("CabinetWClass"), None) }.is_ok()
+    let mut after: Option<HWND> = None;
+    // SAFETY: Read-only lookups of top-level windows by a static class name.
+    while let Ok(folder) = unsafe { FindWindowExW(None, after, w!("CabinetWClass"), None) } {
+        if unsafe { IsWindowVisible(folder) }.as_bool() {
+            return true;
+        }
+        after = Some(folder);
+    }
+    false
 }
 
 /// The taskbar's own "Exit Explorer" (Ctrl+Shift+right-click on it):
