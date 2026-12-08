@@ -176,6 +176,14 @@ pub struct Config {
     pub separate_pinned: bool,
     /// Icons bounce while the app they open is starting.
     pub bounce_on_open: bool,
+    /// Restart Explorer once when the dock starts after other apps, so
+    /// their taskbar badges reach the dock. An app sends its overlay icon
+    /// (the unread count of Zalo, Lark, Teams...) to the taskbar it found
+    /// when it first set one, and keeps it until that taskbar goes away:
+    /// apps opened with Windows before the dock would otherwise keep
+    /// sending them to the hidden taskbar. Skipped while File Explorer
+    /// windows are open, which a restart would close.
+    pub refresh_badges_on_start: bool,
     /// The mascot comes out for moments worth it (an AI plan resetting or
     /// running out, the charger, energy saver).
     pub mascot: bool,
@@ -653,6 +661,7 @@ impl Default for Config {
             show_recents: true,
             separate_pinned: false,
             bounce_on_open: true,
+            refresh_badges_on_start: true,
             mascot: true,
             mascot_character: MascotCharacter::Santa,
             mascot_always_visible: true,

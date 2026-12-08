@@ -49,12 +49,22 @@ pub(super) fn entry_overlay(
             .map(|window| window.hwnd)
             .collect::<Vec<_>>()
     };
+    // Then a hidden window's: an app closed to the notification area still
+    // counts its unread messages, as macOS shows on an app without windows.
+    let of_hidden = |id: &str| {
+        (!muelle_shell::browser_profiles::is_profile(id))
+            .then(|| {
+                crate::overlays::image_for_hidden(id, |hwnd| {
+                    windows.iter().any(|window| window.hwnd == hwnd)
+                })
+            })
+            .flatten()
+    };
+    let of =
+        |id: &str| crate::overlays::image_for(of_app(id).into_iter()).or_else(|| of_hidden(id));
     match entry.role {
-        Role::App => crate::overlays::image_for(of_app(entry.id.as_deref()?).into_iter()),
-        Role::Group => entry
-            .members
-            .iter()
-            .find_map(|id| crate::overlays::image_for(of_app(id).into_iter())),
+        Role::App => of(entry.id.as_deref()?),
+        Role::Group => entry.members.iter().find_map(|id| of(id)),
         Role::Window => {
             let hwnd = entry.id.as_deref().and_then(window_of)?;
             if windows.iter().any(|window| {
@@ -498,7 +508,18 @@ impl App {
     /// progress bars still need the calls.
     pub(super) fn sync_taskband(&mut self) {
         let window = HWND(MAIN_WINDOW.load(Ordering::Relaxed) as *mut _);
-        crate::overlays::start(window);
+        let from_explorer = crate::overlays::start(window);
+        // Apps opened before the dock (with Windows, say) keep sending their
+        // unread counts to the hidden taskbar until it goes away.
+        if from_explorer && self.attention_enabled && self.config.refresh_badges_on_start {
+            if muelle_shell::taskband::folder_windows_open() {
+                muelle_shell::log::line(
+                    "insignias: ventanas de carpetas abiertas; Explorer no se reinicia",
+                );
+            } else {
+                muelle_shell::taskband::restart_explorer();
+            }
+        }
         if self.attention_enabled {
             // The badges Windows keeps for apps, which never reach a window
             // of ours (Outlook and other web apps, Telegram...).

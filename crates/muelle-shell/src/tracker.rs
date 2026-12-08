@@ -824,6 +824,19 @@ fn is_app_window(hwnd: HWND, show_other_workspaces: bool) -> bool {
     }
 }
 
+/// The app `hwnd` belongs to, as `WindowTracker` names it, also for a
+/// window it does not list: an app closed to the notification area keeps its
+/// taskbar overlay on its hidden window. `None` once the window is gone.
+#[must_use]
+pub fn window_app_id(hwnd: isize) -> Option<String> {
+    let hwnd = HWND(hwnd as *mut _);
+    // SAFETY: Read-only query; a stale handle returns false.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    app_id(hwnd)
+}
+
 fn app_id(hwnd: HWND) -> Option<String> {
     if class_name(hwnd) == FRAME_HOST_CLASS {
         return window_aumid(hwnd).map(|aumid| format!("{APPS_FOLDER}{aumid}"));

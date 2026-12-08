@@ -1,0 +1,27 @@
+# Builds the dock on a feature branch of this fork, so a change can be tried
+# on a machine without the MSVC build tools: download `muelle-dock` and put
+# its muelle.exe in place of the installed one.
+name: Fork build
+
+on:
+  push:
+    branches: ["feat/**"]
+  workflow_dispatch:
+
+jobs:
+  dock:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p muelle -p muelle-shell -p muelle-config --all-targets -- -D warnings
+      - run: cargo test -p muelle -p muelle-shell -p muelle-config
+      - run: cargo build --release -p muelle
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muelle-dock
+          path: target/release/muelle.exe
+          retention-days: 14

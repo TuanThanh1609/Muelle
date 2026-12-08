@@ -12,15 +12,22 @@
 //! calls shows nowhere; the property goes back to Explorer when the dock
 //! stops, and the watchdog gives it back if the dock dies.
 //!
-//! An app reads the property when it creates its `ITaskbarList`: apps
-//! started after the dock reach it, one already running may keep talking to
-//! Explorer until it is restarted.
+//! An app's `ITaskbarList` reads the property on its first call and keeps
+//! that window until it is destroyed; only then does it read the property
+//! again. Electron apps (Zalo, Lark, Slack...) keep one `ITaskbarList` for
+//! their window's whole life, so one opened with Windows before the dock
+//! keeps sending its overlays to Explorer's hidden band: `restart_explorer`
+//! destroys that band, and their next call reaches the dock.
+
+use std::time::Duration;
 
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         UI::WindowsAndMessaging::{
-            EnumChildWindows, FindWindowW, GetClassNameW, GetPropW, IsWindow, SetPropW, WM_USER,
+            EnumChildWindows, FindWindowW, GetClassNameW, GetPropW, GetWindowThreadProcessId,
+            IsWindow, PostMessageW, SetPropW, WM_USER,
         },
     },
     core::{BOOL, PCWSTR, w},
@@ -169,6 +176,75 @@ pub fn restore_after_exit() {
     if stale {
         give_back(tray);
     }
+}
+
+/// Whether the property points at Explorer's own task band, as Windows
+/// set it: apps that called the taskbar while it did may still send there.
+pub fn held_by_explorer() -> bool {
+    let Some(tray) = tray() else {
+        return false;
+    };
+    // SAFETY: Read-only property lookup.
+    let held = unsafe { GetPropW(tray, PROPERTY) };
+    explorer_band(tray).is_some_and(|band| band.0 == held.0)
+}
+
+/// Whether File Explorer shows folder windows, which a restart of
+/// Explorer would close.
+pub fn folder_windows_open() -> bool {
+    // SAFETY: Read-only lookup with a static class name.
+    unsafe { FindWindowW(w!("CabinetWClass"), None) }.is_ok()
+}
+
+/// The taskbar's own "Exit Explorer" (Ctrl+Shift+right-click on it):
+/// Explorer saves its state and quits.
+const EXIT_EXPLORER: u32 = WM_USER + 436;
+/// How long Explorer may take to quit before the restart is given up.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long to leave Windows to bring the shell back itself before
+/// starting it.
+const SHELL_GRACE: Duration = Duration::from_millis(1500);
+
+/// Restarts Explorer on a thread of its own, so apps already running send
+/// their next taskbar call to whoever holds the property (see the note
+/// above). The dock takes the new taskbar's calls on `TaskbarCreated`. Does
+/// nothing if Explorer does not quit in time: then no second one starts.
+pub fn restart_explorer() {
+    std::thread::spawn(|| {
+        let Some(tray) = tray() else {
+            return;
+        };
+        let mut pid = 0u32;
+        // SAFETY: Read-only query of Explorer's window.
+        unsafe { GetWindowThreadProcessId(tray, Some(&mut pid)) };
+        // SAFETY: Opened only to wait on; closed below.
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+            crate::log::line("insignias: no se pudo abrir Explorer para reiniciarlo");
+            return;
+        };
+        // SAFETY: A payload-free message to Explorer's taskbar; the handle
+        // is ours and closed once waited on.
+        let exited = unsafe {
+            let posted = PostMessageW(Some(tray), EXIT_EXPLORER, WPARAM(0), LPARAM(0)).is_ok();
+            let exited = posted
+                && WaitForSingleObject(process, EXIT_WAIT.as_millis() as u32) == WAIT_OBJECT_0;
+            let _ = CloseHandle(process);
+            exited
+        };
+        if !exited {
+            crate::log::line("insignias: Explorer no se cerró; no se reinicia");
+            return;
+        }
+        std::thread::sleep(SHELL_GRACE);
+        if tray().is_some() {
+            return;
+        }
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        match std::process::Command::new(format!(r"{windir}\explorer.exe")).spawn() {
+            Ok(_) => crate::log::line("insignias: Explorer reiniciado para las apps ya abiertas"),
+            Err(error) => crate::log::line(&format!("insignias: Explorer no arrancó: {error}")),
+        }
+    });
 }
 
 fn give_back(tray: HWND) {
